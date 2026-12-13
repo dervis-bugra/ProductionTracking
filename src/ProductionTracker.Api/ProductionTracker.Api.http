@@ -1,0 +1,6 @@
+@ProductionTracker.Api_HostAddress = http://localhost:5252
+
+GET {{ProductionTracker.Api_HostAddress}}/weatherforecast/
+Accept: application/json
+
+###

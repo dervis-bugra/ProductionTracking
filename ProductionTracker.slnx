@@ -1,5 +1,6 @@
 <Solution>
   <Folder Name="/src/">
+    <Project Path="src/ProductionTracker.Api/ProductionTracker.Api.csproj" />
     <Project Path="src/ProductionTracker.Domain/ProductionTracker.Domain.csproj" />
     <Project Path="src/ProductionTracker.Infrastructure/ProductionTracker.Infrastructure.csproj" />
   </Folder>
