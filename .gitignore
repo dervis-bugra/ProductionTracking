@@ -480,3 +480,6 @@ $RECYCLE.BIN/
 
 # Vim temporary swap files
 *.swp
+
+# Kisisel egitim notlari GitHub a gitmesin
+egitim/

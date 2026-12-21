@@ -1,90 +1,79 @@
-using System.Security.Claims;
 using System.Text;
+using System.Threading.RateLimiting;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
-using Microsoft.AspNetCore.Identity;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.IdentityModel.Tokens;
 using ProductionTracker.Api;
 using ProductionTracker.Api.Auth;
+using ProductionTracker.Api.Catalog;
 using ProductionTracker.Domain.Entities;
 using ProductionTracker.Infrastructure;
 
+// ---------- 1) HAZIRLIK: ayarlar ve servisler ----------
+
 var builder = WebApplication.CreateBuilder(args);
 
+// Ayarlar user-secrets'tan okunur (kodda şifre yok). Yoksa uygulama hemen durur.
 var connectionString = builder.Configuration.GetConnectionString("Default")
     ?? throw new InvalidOperationException("Bağlantı dizesi bulunamadı.");
 var jwtKey = builder.Configuration["Jwt:Key"]
     ?? throw new InvalidOperationException("Jwt:Key tanımlı değil.");
 
+// "Biri AppDbContext isterse PostgreSQL ile hazırla ve ver"
 builder.Services.AddDbContext<AppDbContext>(o => o.UseNpgsql(connectionString));
 builder.Services.AddScoped<TokenService>();
 
+// Gelen isteklerdeki JWT token'ın nasıl doğrulanacağı
 builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
     .AddJwtBearer(o => o.TokenValidationParameters = new TokenValidationParameters
     {
-        ValidIssuer = TokenService.Issuer,
-        ValidAudience = TokenService.Issuer,
-        IssuerSigningKey = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(jwtKey)),
-        ClockSkew = TimeSpan.FromMinutes(1)
+        ValidIssuer = TokenService.Issuer,       // token'ı kim üretti
+        ValidAudience = TokenService.Issuer,     // token kimin için
+        IssuerSigningKey = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(jwtKey)),  // imza anahtarı
+        ClockSkew = TimeSpan.FromMinutes(1)      // saat farkı toleransı
     });
-builder.Services.AddAuthorization();
+
+// Yetki kuralları: "AdminOnly" yalnızca Admin rolündeki kullanıcıya izin verir
+builder.Services.AddAuthorizationBuilder()
+    .AddPolicy("AdminOnly", p => p.RequireRole(nameof(UserRole.Admin)));
+
+// İstek sınırlama: aynı IP'den dakikada en fazla 10 giriş denemesi (şifre deneme saldırısını yavaşlatır).
+// Not: bir ters vekil (proxy) arkasında IP hep vekilin IP'si görünür; canlıda ayrıca ayarlanmalı.
+builder.Services.AddRateLimiter(o =>
+{
+    o.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+    o.AddPolicy("login", http => RateLimitPartition.GetFixedWindowLimiter(
+        http.Connection.RemoteIpAddress?.ToString() ?? "bilinmiyor",
+        _ => new FixedWindowRateLimiterOptions
+        {
+            PermitLimit = 10,
+            Window = TimeSpan.FromMinutes(1),
+            QueueLimit = 0
+        }));
+});
 
 var app = builder.Build();
+
+// ---------- 2) AÇILIŞ: ilk yöneticiyi ekle ----------
+
 await AdminSeeder.SeedAsync(app.Services, app.Configuration);
 
-app.UseAuthentication();
-app.UseAuthorization();
+// ---------- 3) İSTEK HATTI: sıra önemli ----------
 
+app.UseRateLimiter();      // önce: çok sık istek atanı geri çevir
+app.UseAuthentication();   // sonra: "bu kim?" (token'ı oku)
+app.UseAuthorization();    // en son: "bu kişinin yetkisi var mı?"
+
+// ---------- 4) UÇLAR ----------
+
+// Veritabanına ulaşılabiliyor mu
 app.MapGet("/health", async (AppDbContext db) =>
     await db.Database.CanConnectAsync() ? Results.Ok("Healthy") : Results.StatusCode(503));
 
-app.MapPost("/login", async (LoginRequest req, AppDbContext db, TokenService tokens, HttpContext http) =>
-{
-    var ip = http.Connection.RemoteIpAddress?.ToString();
-    var hasher = new PasswordHasher<User>();
-    var user = await db.Users.FirstOrDefaultAsync(u => u.Username == req.Username);
-
-    // Her başarısızlıkta aynı cevap: kullanıcının var olup olmadığı anlaşılmasın
-    async Task<IResult> Fail(string action)
-    {
-        db.AuditLogs.Add(new AuditLog { UserId = user?.Id, Action = action, Succeeded = false, IpAddress = ip });
-        await db.SaveChangesAsync();
-        return Results.Unauthorized();
-    }
-
-    if (user is null)
-    {
-        // Süre farkından kullanıcı varlığı anlaşılmasın diye boşuna özetle
-        hasher.HashPassword(new User { Username = "", PasswordHash = "" }, req.Password);
-        return await Fail("login_unknown_user");
-    }
-
-    if (user.LockedUntil > DateTime.UtcNow) return await Fail("login_locked");
-
-    var result = hasher.VerifyHashedPassword(user, user.PasswordHash, req.Password);
-    if (result == PasswordVerificationResult.Failed)
-    {
-        user.FailedLoginCount++;
-        if (user.FailedLoginCount >= 5)
-        {
-            user.LockedUntil = DateTime.UtcNow.AddMinutes(15);
-            user.FailedLoginCount = 0;
-        }
-        return await Fail("login_failed");
-    }
-
-    user.FailedLoginCount = 0;
-    user.LockedUntil = null;
-    db.AuditLogs.Add(new AuditLog { UserId = user.Id, Action = "login_success", Succeeded = true, IpAddress = ip });
-    await db.SaveChangesAsync();
-
-    return Results.Ok(new { token = tokens.Create(user) });
-});
-
-app.MapGet("/me", (ClaimsPrincipal user) =>
-    Results.Ok(new { name = user.Identity?.Name, role = user.FindFirstValue(ClaimTypes.Role) }))
-    .RequireAuthorization();
+app.MapAuthEndpoints();          // POST /login, GET /me
+app.MapUserEndpoints();          // POST /users (Admin)
+app.MapRawMaterialEndpoints();   // /raw-materials
+app.MapPartEndpoints();          // /parts
+app.MapProductEndpoints();       // /products
 
 app.Run();
-
-record LoginRequest(string Username, string Password);
