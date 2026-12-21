@@ -40,13 +40,40 @@ public sealed class ErrorBag
         return this;
     }
 
+    public ErrorBag InRange(string field, int value, int min, int max)
+    {
+        if (value < min || value > max) Add(field, $"{min} ile {max} arasında olmalı.");
+        return this;
+    }
+
     public IResult ToResult() => Results.ValidationProblem(_errors);
 }
 
 public static class DbExtensions
 {
-    // Kaydet; bilinen veritabanı hatalarını anlaşılır HTTP cevabına çevir.
-    // Başarılıysa null döner, hata varsa dönülecek cevabı verir.
+    private const string ConcurrencyMessage = "Kayıt başka biri tarafından değiştirildi, yeniden deneyin.";
+
+    // PostgreSQL'in bilinen kural hatalarını anlaşılır HTTP cevabına çevirir; bilinmeyen hatada null döner.
+    public static IResult? MapDatabaseError(DbUpdateException ex)
+    {
+        if (ex is DbUpdateConcurrencyException)
+            return Results.Conflict(new { message = ConcurrencyMessage });
+
+        if (ex.InnerException is not PostgresException pg) return null;
+
+        return pg.SqlState switch
+        {
+            PostgresErrorCodes.UniqueViolation => Results.Conflict(new { message = "Bu değer zaten kayıtlı." }),
+            // DeleteBehavior.Restrict ile silme engeli 23001 koduyla gelir
+            PostgresErrorCodes.ForeignKeyViolation or PostgresErrorCodes.RestrictViolation =>
+                Results.Conflict(new { message = "Bu kayda bağlı başka kayıtlar var." }),
+            PostgresErrorCodes.CheckViolation =>
+                Results.BadRequest(new { message = "Değer veritabanı kuralına uymuyor (örn. stok eksi olamaz)." }),
+            _ => null
+        };
+    }
+
+    // Kaydet; bilinen veritabanı hatalarını cevaba çevir. Başarılıysa null, hata varsa dönülecek cevabı verir.
     public static async Task<IResult?> TrySaveAsync(this AppDbContext db)
     {
         try
@@ -54,37 +81,49 @@ public static class DbExtensions
             await db.SaveChangesAsync();
             return null;
         }
-        catch (DbUpdateConcurrencyException)
+        catch (DbUpdateException ex) when (MapDatabaseError(ex) is not null)
         {
-            // xmin: kayıt, biz okuduktan sonra başkası tarafından değiştirilmiş
-            return Results.Conflict(new { message = "Kayıt başka biri tarafından değiştirildi, yeniden deneyin." });
+            return MapDatabaseError(ex);
         }
-        catch (DbUpdateException ex) when (ex.InnerException is PostgresException pg
-            && pg.SqlState is PostgresErrorCodes.UniqueViolation
-                or PostgresErrorCodes.ForeignKeyViolation
-                or PostgresErrorCodes.RestrictViolation   // DeleteBehavior.Restrict ile silme engeli bu kodla gelir
-                or PostgresErrorCodes.CheckViolation)
+    }
+
+    // Eşzamanlılık çakışmasında (iki istek aynı satırı değiştirmeye çalıştı) işlemi baştan dener:
+    // her denemede veri yeniden okunur, kurallar yeniden işletilir. Kaybeden istek güncel stoku görür.
+    // Deneme sayısı bitince 409 döner.
+    public static async Task<IResult> ExecuteWithRetryAsync(
+        this AppDbContext db, Func<Task<IResult>> attempt, int maxAttempts = 5)
+    {
+        for (var i = 1; ; i++)
         {
-            return pg.SqlState switch
+            db.ChangeTracker.Clear();
+            try
             {
-                PostgresErrorCodes.UniqueViolation => Results.Conflict(new { message = "Bu değer zaten kayıtlı." }),
-                PostgresErrorCodes.ForeignKeyViolation or PostgresErrorCodes.RestrictViolation =>
-                    Results.Conflict(new { message = "Bu kayda bağlı başka kayıtlar var." }),
-                _ => Results.BadRequest(new { message = "Değer veritabanı kuralına uymuyor (örn. stok eksi olamaz)." })
-            };
+                return await attempt();
+            }
+            catch (DbUpdateConcurrencyException) when (i < maxAttempts)
+            {
+                // yeniden dene
+            }
+            catch (DbUpdateException ex) when (MapDatabaseError(ex) is not null)
+            {
+                return MapDatabaseError(ex)!;
+            }
         }
     }
 
     // Başarılı bir işlemi denetim kaydına ekler (kaydetmez: işlemle aynı SaveChanges içinde yazılsın).
     public static void AddAudit(this AppDbContext db, HttpContext http, string action)
     {
-        var idText = http.User.FindFirstValue(ClaimTypes.NameIdentifier);
         db.AuditLogs.Add(new AuditLog
         {
-            UserId = int.TryParse(idText, out var id) ? id : null,
+            UserId = http.GetUserId(),
             Action = action,
             Succeeded = true,
             IpAddress = http.Connection.RemoteIpAddress?.ToString()
         });
     }
+
+    // Token'daki kullanıcı kimliği (giriş yapmamışsa null)
+    public static int? GetUserId(this HttpContext http) =>
+        int.TryParse(http.User.FindFirstValue(ClaimTypes.NameIdentifier), out var id) ? id : null;
 }

@@ -20,7 +20,8 @@ public static class AuthEndpoints
     {
         // POST /login isteği gelince LoginAsync metodu çalışır
         // "login" istek sınırı Program.cs'te tanımlı: IP başına dakikada 10 deneme
-        app.MapPost("/login", LoginAsync).RequireRateLimiting("login");
+        // Giriş ucu doğal olarak herkese açıktır (varsayılan "giriş şart" kuralının istisnası)
+        app.MapPost("/login", LoginAsync).AllowAnonymous().RequireRateLimiting("login");
 
         // GET /me: token ile gelen kişinin kim olduğunu döner. Token yoksa 401.
         app.MapGet("/me", (ClaimsPrincipal user) =>

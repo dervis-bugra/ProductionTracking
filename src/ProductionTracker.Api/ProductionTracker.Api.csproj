@@ -19,6 +19,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\ProductionTracker.Infrastructure\ProductionTracker.Infrastructure.csproj" />
+    <ProjectReference Include="..\ProductionTracker.Application\ProductionTracker.Application.csproj" />
   </ItemGroup>
 
 </Project>
