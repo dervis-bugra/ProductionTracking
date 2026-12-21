@@ -1,0 +1,20 @@
+version: 2
+
+updates:
+  # NuGet paketleri: güvenlik yamaları ve güncellemeler için haftalık pull request açar
+  - package-ecosystem: nuget
+    directory: "/"
+    schedule:
+      interval: weekly
+    ignore:
+      # Proje .NET 10 üzerinde; .NET 11 (büyük sürüm) paketlerine kendiliğinden geçilmesin
+      - dependency-name: "Microsoft.*"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "Npgsql.*"
+        update-types: ["version-update:semver-major"]
+
+  # GitHub Actions sürümleri
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly

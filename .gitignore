@@ -483,3 +483,6 @@ $RECYCLE.BIN/
 
 # Kisisel egitim notlari GitHub a gitmesin
 egitim/
+
+# Veritabani yedekleri (kisisel veri icerir) repoya girmesin
+backups/
